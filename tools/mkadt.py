@@ -2,8 +2,9 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--pixel1]
+address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--pixel1] [--a750fn]
 --pixel1: Google Pixel 1 (sailfish, MSM8996) presented as an iPhone 8 instead.
+--a750fn: Samsung Galaxy A7 (2018) SM-A750FN (Exynos 7885) presented as an iPhone X. UNVERIFIED, see A750FN.md.
 """
 import hashlib, os, struct, sys
 
@@ -47,6 +48,38 @@ PIXEL1 = dict(
           (0x100, 1, 2150400000), (0x101, 1, 2150400000)],
 )
 
+# Samsung Galaxy A7 (2018), SM-A750FN (a7y18lte, Exynos 7885), from the Samsung kernel
+# device tree (arch/arm64/boot/dts/exynos/exynos7885*.dtsi, e.g. the Quantum Quack
+# kernel source). Everything marked UNVERIFIED must be checked on the real phone
+# (tools/a750fn-collect.sh) before a first boot: a wrong memory map or MMIO base
+# gives a dead phone screen with no log.
+A750FN = dict(
+    # DRAM as seen by the running Linux kernel (/proc/iomem on a 4 GB phone):
+    # 0x80000000-0xBD4FFFFF, 0xC0000000-0xFFFFFFFF, 0x880000000-0x8FFFFFFF. S-Boot's
+    # carve-outs (cmdline logs, ess_setup, tima_log) are all in the low bank. In the
+    # high 1 GB bank only 0xE0000000+0xD00000 (memreserve), the framebuffer at
+    # 0xEC000000 and the modem/CP areas (0xF5400000 and up) are special, so use 512 MB
+    # at 0xC0000000. Not yet proven to be usable from our own boot: the first boot
+    # attempt is the test.
+    phys_base=0xC0000000, mem_size=0x20000000,
+    # GICv2 (arm,cortex-a15-gic): distributor, CPU interface. NOT GICv3.
+    gicd=0x12301000, gicd_size=0x1000, gicc=0x12302000, gicc_size=0x1000,
+    vtimer=27,           # virtual timer PPI 11 -> INTID 27
+    timebase=26000000,   # DT: clock-frequency of the arch timer
+    # Framebuffer ABL/S-Boot hands over; UNVERIFIED pixel format, stride and whether
+    # the panel needs a refresh kick (so no kick-off register is emitted).
+    fb=0xEC000000, fb_size=0x1400000, fb_w=1080, fb_h=2220, fb_bpp=32,
+    # eMMC: DesignWare MMC (samsung,exynos-dw-mshc), SPI 146 -> INTID 178
+    mmc=0x13500000, mmc_size=0x2000, mmc_intid=146 + 32,
+    # MPIDR, cluster (Aff1), max clock: 6 x Cortex-A53 (2 clusters) + 2 x Cortex-A73.
+    # DT order: the A53s come first, so the boot CPU is the A53 at MPIDR 0x100.
+    # Clock rates: cpuinfo_max_freq read from the phone (1586 MHz A53, 2184 MHz A73).
+    cpus=[(0x100, 1, 1586000000), (0x101, 1, 1586000000),
+          (0x102, 1, 1586000000), (0x103, 1, 1586000000),
+          (0x200, 2, 1586000000), (0x201, 2, 1586000000),
+          (0x0, 0, 2184000000), (0x1, 0, 2184000000)],
+)
+
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
@@ -85,7 +118,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, pixel1=False):
+def build(seed=None, qemu=False, highmem=False, pixel1=False, a750fn=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
@@ -93,6 +126,11 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
     if pixel1:
         P = PIXEL1
         phys_base, mem_size, gicd, gicr, vtimer = P['phys_base'], P['mem_size'], P['gicd'], P['gicr'], P['vtimer']
+    if a750fn:
+        P = A750FN
+        phys_base, mem_size, gicd, gicr, vtimer, timebase = (
+            P['phys_base'], P['mem_size'], P['gicd'], P['gicc'], P['vtimer'], P['timebase'])
+        print('WARNING: --a750fn framebuffer format and DRAM usability from a custom boot are UNVERIFIED', file=sys.stderr)
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -152,7 +190,7 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
     # QEMU retains its original single-CPU tree: its MPIDRs differ from sweet.
     cpu_nodes = []
     for core in range(1 if qemu else 8):
-        if pixel1:
+        if pixel1 or a750fn:
             break
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
@@ -195,6 +233,28 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
             ('peripheral-frequency', u32(timebase)),
             ('fixed-frequency', u32(timebase)),
         ]))
+    # A750FN: 6 x Cortex-A53 + 2 x Cortex-A73, one SMP cluster as on sweet; only the
+    # boot CPU (first in DT order) starts running, the rest are started via PSCI.
+    for core, (mpidr, cluster, hz) in enumerate(A750FN['cpus'] if a750fn else []):
+        cpu_nodes.append(node(f'cpu{core}', [
+            ph(),
+            ('device_type', cstr('cpu')),
+            ('compatible', cstr('arm,cortex-a73' if mpidr < 0x100 else 'arm,cortex-a53') + cstr('ARM,v8')),
+            ('reg', u32(mpidr)),
+            ('cpu-id', u32(core)),
+            ('cluster-id', u32(0)),
+            ('cluster-type', u32(0)),
+            ('die-cluster-id', u32(0)),
+            ('cluster-core-id', u32(core)),
+            ('l2-cache-id', u32(cluster)),
+            ('state', cstr('running' if core == 0 else 'stopped')),
+            ('timebase-frequency', u32(timebase)),
+            ('clock-frequency', u32(hz)),
+            ('bus-frequency', u32(100000000)),
+            ('memory-frequency', u32(1866000000)),
+            ('peripheral-frequency', u32(timebase)),
+            ('fixed-frequency', u32(timebase)),
+        ]))
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
@@ -205,6 +265,17 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
         ('virtual-timer-intid', u32(vtimer)),
         ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
     ] + ([('redistributor-stride', u32(PIXEL1['gicr_stride']))] if pixel1 else []))
+    if a750fn:
+        # GICv2: distributor + CPU interface instead of distributor + redistributors.
+        # The kernel needs a new GICv2 driver for this (not written yet).
+        P = A750FN
+        gic = node('gic', [
+            ph(),
+            ('compatible', cstr('arm,gic-v2')),
+            ('interrupt-controller', b''),
+            ('virtual-timer-intid', u32(vtimer)),
+            ('reg', u64(P['gicd'] - SOC_BASE, P['gicd_size'], P['gicc'] - SOC_BASE, P['gicc_size'])),
+        ])
     arm_io = node('arm-io', [
         ph(),
         ('device_type', cstr('sweet-io')),
@@ -257,12 +328,34 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
             ('kickoff-reg', u64(P['fb_kickoff'])),
         ])
 
+    if a750fn:
+        P = A750FN
+        fbcon = node('sweet-fbcon', [
+            ph(),
+            ('reg', u64(P['fb'], P['fb_size'])),
+            ('width', u32(P['fb_w'])),
+            ('height', u32(P['fb_h'])),
+            ('stride', u32(P['fb_w'] * P['fb_bpp'] // 8)),
+            ('bits-per-pixel', u32(P['fb_bpp'])),
+        ])
+
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
     ufs = node('sweet-ufs', [
         ph(),
         ('compatible', cstr('qcom,ufshc')),
         ('reg', u64(PIXEL1['ufs'], PIXEL1['ufs_size']) if pixel1 else u64(UFS, UFS_SIZE)),
     ])
+
+    if a750fn:
+        # eMMC host (DesignWare MMC, Exynos variant); needs a new kernel driver
+        # replacing sweet_ufs.c (not written yet). Absolute physical reg.
+        P = A750FN
+        ufs = node('sweet-mmc', [
+            ph(),
+            ('compatible', cstr('samsung,exynos-dw-mshc')),
+            ('reg', u64(P['mmc'], P['mmc_size'])),
+            ('interrupt-id', u32(P['mmc_intid'])),
+        ])
 
     # pmap_compute_max_asids requires the node even when no overrides are set.
     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
@@ -297,6 +390,9 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
     compat = cstr(ident[0]) + cstr(ident[1]) + cstr('xiaomi,sweet')
     if pixel1:
         compat += cstr(ident[3])
+    if a750fn:
+        ident = ident[:3] + ('samsung,a7y18lte', 'samsung,exynos7885')
+        compat += cstr(ident[3])
     return node('device-tree', [
         ph(),
         ('compatible', compat + cstr(ident[4]) + cstr('AppleARM')),
@@ -310,7 +406,7 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False):
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, pixel1='--pixel1' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, pixel1='--pixel1' in sys.argv, a750fn='--a750fn' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
