@@ -2,7 +2,9 @@
 """Repack a Samsung Exynos boot.img (Android v0 header, separate DTBH image, signed
 trailer), replacing only the kernel. Ramdisk, DT image, header fields and the
 SEANDROIDENFORCE trailer are kept as in the stock image.
-Usage: tools/mkboot-samsung.py STOCK_BOOT.img KERNEL_IMAGE OUT.img [--cmdline STR]
+Usage: tools/mkboot-samsung.py STOCK_BOOT.img KERNEL_IMAGE OUT.img [--cmdline STR] [--trailer keep|marker|none]
+--trailer: keep (default) the stock 544-byte signer trailer, marker = only the 16-byte
+SEANDROIDENFORCE string, none = no trailer at all.
 Without a replacement kernel (KERNEL_IMAGE = -) it re-packs the stock kernel; the
 output should then be byte-identical to the input (self-test)."""
 import hashlib, struct, sys
@@ -12,6 +14,10 @@ def main():
     cmdline = None
     if '--cmdline' in args:
         i = args.index('--cmdline'); cmdline = args[i + 1].encode(); del args[i:i + 2]
+    trailer_mode = 'keep'
+    if '--trailer' in args:
+        i = args.index('--trailer'); trailer_mode = args[i + 1]; del args[i:i + 2]
+        assert trailer_mode in ('keep', 'marker', 'none')
     stock, kernel_path, out = args
     b = open(stock, 'rb').read()
     assert b[:8] == b'ANDROID!', 'not an Android boot image'
@@ -23,6 +29,10 @@ def main():
     second = b[off:off + ssize]; off += up(ssize)
     dt = b[off:off + dtsize]; off += up(dtsize)
     trailer = b[page + up(ksize) + up(rsize) + up(ssize) + dtsize:]
+    if trailer_mode == 'marker':
+        trailer = trailer[:16] if trailer[:16] == b'SEANDROIDENFORCE' else b'SEANDROIDENFORCE'
+    elif trailer_mode == 'none':
+        trailer = b''
     assert dt[:4] == b'DTBH', 'expected a DTBH device tree image'
     if kernel_path != '-':
         kernel = open(kernel_path, 'rb').read()
