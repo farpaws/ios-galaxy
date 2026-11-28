@@ -5,6 +5,16 @@
 // It touches no system registers and no hardware other than that framebuffer, uses no
 // stack, and is position independent (S-Boot may load the Image at a randomised address).
 //
+// Build variants (as --defsym DISPLAY=0|1):
+//   DISPLAY=0 "ping":    no framebuffer or display access at all. Waits, then resets the
+//                        SoC into recovery (PMU SYSIP_DAT0 = 0xFF, PMU SWRESET = 1, as the
+//                        Samsung kernel's exynos-reboot does for "reboot recovery").
+//                        If the phone lands in Lineage recovery by itself after a while, the
+//                        stub ran. No need to see anything on screen.
+//   DISPLAY=1 "display": draws the pattern below, kicks the DECON (the panel is command
+//                        mode and only shows a new frame when a trigger is sent), updates
+//                        the counter 16 times, then resets into recovery like "ping".
+//
 // Pattern, top to bottom: 8 bands (words 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF,
 // 0xFFFFFF00, 0xFF00FFFF, 0xFFFF00FF, 0xFF808080 = red, green, blue, white, yellow, cyan,
 // magenta, gray if the format is XRGB8888), a 4 px black frame around the screen, and
@@ -19,19 +29,8 @@
 	.section .text
 	.globl	_start
 _start:
-	b	start			// code0: branch over the Image header
-	.long	0			// code1
-	.quad	0x80000			// text_offset (same as the stock kernel)
-	.quad	_end - _start		// image_size
-	.quad	0x0a			// flags (same as the stock kernel: LE, 4K pages)
-	.quad	0			// res2
-	.quad	0			// res3
-	.quad	0			// res4
-	.ascii	"ARM\x64"		// magic
-	.long	0			// res5
-
-start:
 	msr	daifset, #0xf		// mask all exceptions
+.if DISPLAY
 	adr	x10, bands
 	mov	x11, #0			// band index
 	mov	x12, #0			// y
@@ -72,6 +71,7 @@ band_loop:
 	mov	x2, #WIDTH
 	mov	x3, #4
 	bl	fill_rect
+	bl	decon_kick
 
 	mov	x20, #0			// counter
 beat:
@@ -92,11 +92,48 @@ bit_loop:
 	cmp	x21, #4
 	b.ne	bit_loop
 	dsb	sy
+	bl	decon_kick
 	mov	x25, #0x400000
 1:	subs	x25, x25, #1
 	b.ne	1b
 	add	x20, x20, #1
-	b	beat
+	cmp	x20, #16
+	b.ne	beat
+.else
+	mov	x25, #0x4000000		// "ping": just wait (about 10-60 s depending on CPU speed)
+1:	subs	x25, x25, #1
+	b.ne	1b
+.endif
+
+	// reset the SoC into recovery
+	ldr	x0, =0x11C80810		// PMU SYSIP_DAT0: reboot reason
+	mov	w1, #0xFF		// REBOOT_MODE_RECOVERY
+	str	w1, [x0]
+	ldr	x0, =0x11C80400		// PMU SWRESET
+	mov	w1, #1
+	str	w1, [x0]
+	dsb	sy
+2:	wfe
+	b	2b
+
+.if DISPLAY
+// DECON_F (0x14860000): direct-on, latch shadow registers, unmask / fire the trigger.
+// Register layout from the Samsung decon_8890 driver (GLOBAL_CONTROL 0x00 bits 0-1,
+// SHADOW_REG_UPDATE_REQ 0x60 bit 31, HW_SW_TRIG_CONTROL 0x70 bit 5 mask, bit 8 sw trigger).
+decon_kick:
+	ldr	x9, =0x14860000
+	ldr	w0, [x9, #0x00]
+	orr	w0, w0, #3
+	str	w0, [x9, #0x00]
+	mov	w0, #0x80000000
+	str	w0, [x9, #0x60]
+	ldr	w0, [x9, #0x70]
+	and	w0, w0, #0xFFFFFFDF
+	orr	w0, w0, #0x100
+	str	w0, [x9, #0x70]
+	dsb	sy
+	ret
+.endif
 
 // fill_rect(x0 = x, x1 = y, x2 = width, x3 = height, w4 = color)
 // x, width must be even (64-bit stores, MMU off => stores must stay aligned).
