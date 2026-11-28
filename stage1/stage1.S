@@ -6,6 +6,9 @@
 // stack, and is position independent (S-Boot may load the Image at a randomised address).
 //
 // Build variants (as --defsym DISPLAY=0|1):
+// Observed on a real A750FN: the SoC reset below powers the phone OFF (it does not reboot into
+// recovery), so the moment the phone switches off is the heartbeat: ~20 s after the logo for
+// "ping", ~20 s (3 s + 16 x 1 s) for "display". An instant power-off means the delay is too short.
 //   DISPLAY=0 "ping":    no framebuffer or display access at all. Waits, then resets the
 //                        SoC into recovery (PMU SYSIP_DAT0 = 0xFF, PMU SWRESET = 1, as the
 //                        Samsung kernel's exynos-reboot does for "reboot recovery").
@@ -71,6 +74,9 @@ band_loop:
 	mov	x2, #WIDTH
 	mov	x3, #4
 	bl	fill_rect
+	ldr	x25, =0x78000000	// about 3 s: pattern is in memory, no display register touched yet
+3:	subs	x25, x25, #1
+	b.ne	3b
 	bl	decon_kick
 
 	mov	x20, #0			// counter
@@ -93,14 +99,14 @@ bit_loop:
 	b.ne	bit_loop
 	dsb	sy
 	bl	decon_kick
-	mov	x25, #0x400000
+	ldr	x25, =0x28000000	// about 1 s per counter step
 1:	subs	x25, x25, #1
 	b.ne	1b
 	add	x20, x20, #1
 	cmp	x20, #16
 	b.ne	beat
 .else
-	mov	x25, #0x4000000		// "ping": just wait (about 10-60 s depending on CPU speed)
+	ldr	x25, =0x300000000	// "ping": wait about 20 s (calibrated: 0x4000000 iterations took well under 1 s)
 1:	subs	x25, x25, #1
 	b.ne	1b
 .endif
