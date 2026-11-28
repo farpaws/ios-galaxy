@@ -17,7 +17,8 @@ open(sys.argv[2], 'wb').write(b.ljust(1 << 20, b'\0'))
 PY
   python3 "$here/../tools/mkboot-samsung.py" "$tpl" "$out/stage1-$name-Image" "$out/boot-stage1-$name.img" --trailer marker
   d=$(mktemp -d); cp "$out/boot-stage1-$name.img" "$d/boot.img"
-  (cd "$d" && tar -H ustar -cf "$out/stage1-$name-AP.tar" boot.img)
-  md5sum -t "$out/stage1-$name-AP.tar" >> "$out/stage1-$name-AP.tar"
-  mv "$out/stage1-$name-AP.tar" "$out/stage1-$name-AP.tar.md5"
+  (cd "$d" && tar -H ustar -cf "stage1-$name-AP.tar" boot.img \
+     && cp "stage1-$name-AP.tar" "$out/stage1-$name-AP.tar" \
+     && md5sum -t "stage1-$name-AP.tar" >> "stage1-$name-AP.tar" \
+     && mv "stage1-$name-AP.tar" "$out/stage1-$name-AP.tar.md5")   # md5 line uses a bare file name, as Odin expects
 done
