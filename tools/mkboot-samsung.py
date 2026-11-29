@@ -2,7 +2,8 @@
 """Repack a Samsung Exynos boot.img (Android v0 header, separate DTBH image, signed
 trailer), replacing only the kernel. Ramdisk, DT image, header fields and the
 SEANDROIDENFORCE trailer are kept as in the stock image.
-Usage: tools/mkboot-samsung.py STOCK_BOOT.img KERNEL_IMAGE OUT.img [--cmdline STR] [--trailer keep|marker|none]
+Usage: tools/mkboot-samsung.py STOCK_BOOT.img KERNEL_IMAGE OUT.img [--cmdline STR] [--trailer keep|marker|none] [--ramdisk FILE]
+--ramdisk: replace the ramdisk with FILE (any bytes; the loader, not Android, reads it).
 --trailer: keep (default) the stock 544-byte signer trailer, marker = only the 16-byte
 SEANDROIDENFORCE string, none = no trailer at all.
 Without a replacement kernel (KERNEL_IMAGE = -) it re-packs the stock kernel; the
@@ -14,6 +15,9 @@ def main():
     cmdline = None
     if '--cmdline' in args:
         i = args.index('--cmdline'); cmdline = args[i + 1].encode(); del args[i:i + 2]
+    ramdisk_path = None
+    if '--ramdisk' in args:
+        i = args.index('--ramdisk'); ramdisk_path = args[i + 1]; del args[i:i + 2]
     trailer_mode = 'keep'
     if '--trailer' in args:
         i = args.index('--trailer'); trailer_mode = args[i + 1]; del args[i:i + 2]
@@ -36,8 +40,11 @@ def main():
     assert dt[:4] == b'DTBH', 'expected a DTBH device tree image'
     if kernel_path != '-':
         kernel = open(kernel_path, 'rb').read()
+    if ramdisk_path:
+        ramdisk = open(ramdisk_path, 'rb').read()
     h = bytearray(b[:page])
     struct.pack_into('<I', h, 8, len(kernel))
+    struct.pack_into('<I', h, 16, len(ramdisk))
     if cmdline is not None:
         assert len(cmdline) < 512
         h[64:576] = cmdline.ljust(512, b'\0')
