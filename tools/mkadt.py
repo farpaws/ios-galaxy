@@ -4,7 +4,7 @@
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--pixel1] [--a750fn]
 --pixel1: Google Pixel 1 (sailfish, MSM8996) presented as an iPhone 8 instead.
---a750fn: Samsung Galaxy A7 (2018) SM-A750FN (Exynos 7885) presented as an iPhone X. UNVERIFIED, see A750FN.md.
+--a750fn: Samsung Galaxy A7 (2018) SM-A750FN (Exynos 7885) presented as an iPhone 8 (D20AP, ARMv8.0-clean userland like the Pixel 1, which has the same kind of Cortex cores). UNVERIFIED, see A750FN.md.
 """
 import hashlib, os, struct, sys
 
@@ -296,8 +296,8 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False, a750fn=False):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(750 if pixel1 else 1125)),
-            ('canvas-height', u32(1334 if pixel1 else 2436)),
+            ('canvas-width', u32(750 if (pixel1 or a750fn) else 1125)),
+            ('canvas-height', u32(1334 if (pixel1 or a750fn) else 2436)),
         ])] + ([
         # Wi-Fi (bsd/dev/sailfish_wlan.c, QCA6174 on PCIe): launchd starts
         # wifid only if the tree has a node named wlan; SailfishWLAN (the
@@ -372,7 +372,7 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False, a750fn=False):
         ('opposed-power-vol-buttons', u32(1)),
     ])
 
-    product_props = d22ap_product(D20AP_ADT if pixel1 else D22AP_ADT)
+    product_props = d22ap_product(D20AP_ADT if (pixel1 or a750fn) else D22AP_ADT)
     if pixel1 and product_props:
         # The Pixel panel is sRGB, and with "P3" iOS picks deep-color snapshot
         # surfaces (MaterialKit b3a8, CA w30r) that CoreAnimation's CPU renderer
@@ -386,6 +386,7 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False, a750fn=False):
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
     # Pixel 1 keeps 'xiaomi,sweet' for the same kernel matching (one platform expert).
     ident = (('D20AP', 'iPhone10,1', 'D20', 'google,sailfish', 'qcom,msm8996') if pixel1 else
+             ('D20AP', 'iPhone10,1', 'D20', 'samsung,a7y18lte', 'samsung,exynos7885') if a750fn else
              ('D22AP', 'iPhone10,3', 'D22', 'xiaomi,sweet', 'qcom,sm7150'))
     compat = cstr(ident[0]) + cstr(ident[1]) + cstr('xiaomi,sweet')
     if pixel1:
