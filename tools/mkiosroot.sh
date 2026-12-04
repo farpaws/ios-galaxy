@@ -99,18 +99,23 @@ done
 # and mode, plus a .migrated marker, else asks a helper and crashes
 # ("BUG IN LIBTRACE: Failed to migrate directory").
 db="$work/root/private/var/db"
-sudo install -d -o 272 -g 272 -m 0751 "$db/diagnostics"
-sudo install -d -o 272 -g 272 -m 0755 "$db/uuidtext" "$db/diagnostics/timesync"
+# The owner is set with chown afterwards: install -o/-g only take names in some coreutils
+# builds (the Rust uutils install shipped by Ubuntu 25.10+ rejects "-o 272"), and 272 has no name
+# on a Linux host anyway. chown accepts plain numeric ids everywhere.
+sudo install -d -m 0751 "$db/diagnostics"
+sudo install -d -m 0755 "$db/uuidtext" "$db/diagnostics/timesync"
 for d in diagnostics uuidtext diagnostics/timesync; do
-	sudo install -o 272 -g 272 -m 0644 /dev/null "$db/$d/.migrated"
+	sudo install -m 0644 /dev/null "$db/$d/.migrated"
 done
+sudo chown 272:272 "$db/diagnostics" "$db/uuidtext" "$db/diagnostics/timesync" \
+	"$db/diagnostics/.migrated" "$db/uuidtext/.migrated" "$db/diagnostics/timesync/.migrated"
 
 # System keybag for the built-in AppleKeyStore (no passcode).
-sudo install -d -m 0700 -o 0 -g 0 "$work/root/private/var/keybags"
+sudo install -d -m 0700 "$work/root/private/var/keybags"          # created by root: owner root:root
 printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
-	sudo install -m 0600 -o 0 -g 0 /dev/stdin "$work/root/private/var/keybags/systembag.kb"
+	sudo install -m 0600 /dev/stdin "$work/root/private/var/keybags/systembag.kb"
 
 df -h "$work/root"
 sudo umount "$work/root"
