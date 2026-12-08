@@ -45,7 +45,7 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -514,6 +514,13 @@
+@@ -514,6 +514,20 @@
  	mov		x21, #0
  
  #if defined(SWEET)
@@ -56,12 +56,19 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 +	adrp	x9, EXT(sweet_early_pstore_off)@page
 +	mov		w10, #1
 +	str		w10, [x9, EXT(sweet_early_pstore_off)@pageoff]
++	MOV64	x9, (0xEC000000 + 2188 * 4320)
++	MOV64	x10, 0xFF00FF00FF00FF00
++	mov		x11, #(32 * 4320 / 8)
++1:	str		x10, [x9], #8
++	subs	x11, x11, #1
++	b.ne	1b
++	dsb		sy
 +	b		Lsweet_s0_after
 +Lsweet_s0_run:
  	/*
  	 * Stage 0, MMU off: append a line to the pstore console record the
  	 * shim started (layout in sweet_early.c), no stack or page tables.
-@@ -687,6 +694,10 @@
+@@ -687,6 +701,10 @@
  Lkernelcache_base_found:
  
  #if defined(SWEET)
@@ -72,11 +79,20 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
  	/*
  	 * Early log block (pstore zone, sweet_early.c): one 32MB Device block
  	 * in the EXISTING V=P L2 table. Both it and RAM use L1 index 0; another
-@@ -702,6 +713,7 @@
+@@ -702,6 +720,16 @@
  	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
  	add		x13, x25, #(2 * PGBYTES)
  	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	b		Lsweet_after_early_map
 +Lsweet_skip_early_map:
++	MOV64	x10, (0xEC000000 + 2188 * 4320)
++	MOV64	x11, 0xFFFFFF00FFFFFF00
++	mov		x12, #(32 * 4320 / 8)
++1:	str		x11, [x10], #8
++	subs	x12, x12, #1
++	b.ne	1b
++	dsb		sy
++Lsweet_after_early_map:
  #endif
  
  	/* Ensure TTEs are visible */
