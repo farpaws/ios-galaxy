@@ -1,0 +1,68 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1836,6 +1836,9 @@
+ static void
+ sweet_early_map_final(void)
+ {
++	if (gPhysBase == 0xC0000000ULL) {
++		return;
++	}
+ 	const vm_map_address_t va = SWEET_EARLY_FB_VA;
+ 	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -514,6 +514,10 @@
+ 	mov		x21, #0
+ 
+ #if defined(SWEET)
++	ldr		x9, [x20, #16]
++	MOV64	x10, 0xC0000000
++	cmp		x9, x10
++	b.eq	Lsweet_s0_after
+ 	/*
+ 	 * Stage 0, MMU off: append a line to the pstore console record the
+ 	 * shim started (layout in sweet_early.c), no stack or page tables.
+@@ -687,6 +691,10 @@
+ Lkernelcache_base_found:
+ 
+ #if defined(SWEET)
++	ldr		x10, [x20, #16]
++	MOV64	x11, 0xC0000000
++	cmp		x10, x11
++	b.eq	Lsweet_skip_early_map
+ 	/*
+ 	 * Early log block (pstore zone, sweet_early.c): one 32MB Device block
+ 	 * in the EXISTING V=P L2 table. Both it and RAM use L1 index 0; another
+@@ -702,6 +710,7 @@
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++Lsweet_skip_early_map:
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -26,6 +26,8 @@
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_disabled, early_panicking;
+ 
++extern uint64_t gPhysBase;
++
+ /*
+  * Ring like Linux persistent_ram: start = next write position, size grows
+  * to the buffer size; Android unrolls it as data[start..size) + data[0..start).
+@@ -61,6 +63,9 @@
+ void
+ sweet_log_putc(char c)
+ {
++	if (gPhysBase == 0xC0000000ULL) {
++		return;
++	}
+ 	if (log_line_start && c != '\n') {
+ 		uint64_t t;
+ 		__asm__ volatile ("isb");
