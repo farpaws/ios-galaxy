@@ -1,0 +1,155 @@
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -68,10 +68,12 @@
+ #define GICC_BPR                0x08
+ #define GICC_IAR                0x0C
+ #define GICC_EOIR               0x10
+ #define GICC_CTLR_ENABLEGRP1    0x1
++#define GICD_SGIR               0xF00
+ 
+ uint64_t sweet_gic_ack(void);
+ void sweet_gic_eoi(uint64_t iar);
++void sweet_gicv2_send_sgi(unsigned int logical_cpu, uint32_t sgi);
++static uint8_t sweet_gicv2_target_mask[MAX_CPUS];
+ 
+ /*
+  * Acknowledge the highest-priority pending interrupt. GICv3: system register. GICv2: the
+@@ -96,6 +98,17 @@
+                __builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
+        }
+ }
++
++void
++sweet_gicv2_send_sgi(unsigned int logical_cpu, uint32_t sgi)
++{
++       uint8_t mask = logical_cpu < MAX_CPUS ? sweet_gicv2_target_mask[logical_cpu] : 0;
++       if (!mask) {
++               mask = (uint8_t)(1u << (logical_cpu & 7u));
++       }
++       gicd_write32(GICD_SGIR, ((uint32_t)mask << 16) | (1u << 15) | (sgi & 0xfu));
++       __builtin_arm_dsb(DSB_SY);
++}
+ #endif /* SWEET */
+ 
+ static vm_offset_t
+@@ -213,6 +226,10 @@
+ static void
+ sweet_gicv2_init_cpu(void)
+ {
++       int cpu = cpu_number();
++       if (cpu >= 0 && cpu < MAX_CPUS) {
++               sweet_gicv2_target_mask[cpu] = (uint8_t)gicd_read32(GICD_ITARGETSR(0));
++       }
+        for (unsigned int i = 0; i < 32; i += 4) {
+                gicd_write32(GICD_IPRIORITYR(i), 0xA0A0A0A0);
+        }
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -20,6 +20,8 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++extern "C" bool sweet_gic_v2;
++extern "C" void sweet_gicv2_send_sgi(unsigned int logical_cpu, uint32_t sgi);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -143,9 +145,9 @@
+                }
+                IOSleep(1);
+        }
+-       /* The supplied ADT has cpu0 as the boot CPU and ascending A55 nodes. */
+-       if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+-               panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
++       /* Boot CPU is logical CPU 0 (MPIDR 0 on Sweet/Pixel 1, 0x100 on A750FN). */
++       if (topology->boot_cpu->cpu_id != 0) {
++               panic("SWEET CPU: expected boot logical CPU 0");
+        }
+        for (unsigned int i = 0; i < topology->num_cpus; i++) {
+                SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+@@ -216,6 +218,10 @@
+        if (logical >= topology->num_cpus) {
+                panic("SWEET CPU: invalid SGI target %u", logical);
+        }
++       if (sweet_gic_v2) {
++               sweet_gicv2_send_sgi(logical, SWEET_IPI_SGI);
++               return;
++       }
+        /* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
+        uint64_t mpidr = topology->cpus[logical].phys_id;
+        unsigned int aff0 = mpidr & 0xff;
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -44,7 +44,7 @@
+     "   {"
+     "     'IOClass'         = SweetCPU;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+-    "     'IONameMatch'     = 'qcom,kryo';"  /* Pixel 1 (MSM8996) cpu nodes */
++    "     'IONameMatch'     = ('arm,cortex-a53', 'arm,cortex-a73', 'qcom,kryo', 'qcom,kryo470');"
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -721,6 +721,8 @@
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride, fbcon_bypp = 4;
+ /* Command-mode panels (Pixel 1) only refresh when this register gets a 1. */
+ static volatile uint32_t *fbcon_kickoff;
++/* Exynos 7885 DECON_F base (A750FN command-mode AMOLED panel). */
++static volatile uint32_t *fbcon_decon;
+ 
+ static inline void
+ fbcon_px(uint32_t x, uint32_t y, uint32_t c)
+@@ -767,16 +769,24 @@
+ {
+        static uint64_t last;
+ 
+-       if (fbcon_kickoff == NULL) {
++       if (fbcon_kickoff == NULL && fbcon_decon == NULL) {
+                return;
+        }
+        uint64_t now = mach_absolute_time();
+        if (!force && now - last < gPEClockFrequencyInfo.timebase_frequency_hz / 50) {
+                return;
+        }
+        last = now;
+        __builtin_arm_dsb(DSB_SY);
+-       *fbcon_kickoff = 1;
++       if (fbcon_kickoff != NULL) {
++               *fbcon_kickoff = 1;
++       }
++       if (fbcon_decon != NULL) {
++               fbcon_decon[0x00 / 4] |= 3u;
++               fbcon_decon[0x60 / 4] = 0x80000000u;
++               fbcon_decon[0x70 / 4] = (fbcon_decon[0x70 / 4] & ~0x20u) | 0x100u;
++               __builtin_arm_dsb(DSB_SY);
++       }
+ }
+ 
+ static void
+@@ -865,6 +875,12 @@
+                        fbcon_kickoff = (volatile uint32_t *)(page + (*kick & PAGE_MASK));
+                }
+        }
++       if (SecureDTGetProperty(entry, "decon-base", (void const **)&kick, &size) == kSuccess && size == 8) {
++               vm_offset_t page = ml_io_map(trunc_page_64(*kick), PAGE_SIZE);
++               if (page != 0) {
++                       fbcon_decon = (volatile uint32_t *)(page + (*kick & PAGE_MASK));
++               }
++       }
+        fbcon_base = (volatile uint8_t *)ml_io_map_wcomb(reg[0], reg[1]);
+        sweet_early_mark(18, "fbcon mapping returned");
+        if (fbcon_base != NULL) {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -469,9 +469,7 @@
+                }
+                s->release();
+        }
+-       if (fScaled) {
+-               sweet_fbcon_kick(true);
+-       }
++       sweet_fbcon_kick(true);
+ }
+ 
+ bool

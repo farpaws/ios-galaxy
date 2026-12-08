@@ -6,6 +6,11 @@
 #define FB_W		1080
 #define FB_H		1920
 #define FB_BPP		3		/* RGB888, YSTRIDE 0xca8 */
+#elif defined(A750FN)
+#define FB_BASE         0xec000000UL
+#define FB_W            1080
+#define FB_H            2220
+#define FB_BPP          4
 #else
 #define FB_BASE		0x9c000000UL	/* reserved-memory cont_splash_region */
 #define FB_W		1080

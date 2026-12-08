@@ -337,6 +337,7 @@ def build(seed=None, qemu=False, highmem=False, pixel1=False, a750fn=False):
             ('height', u32(P['fb_h'])),
             ('stride', u32(P['fb_w'] * P['fb_bpp'] // 8)),
             ('bits-per-pixel', u32(P['fb_bpp'])),
+            ('decon-base', u64(0x14860000)),
         ])
 
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).

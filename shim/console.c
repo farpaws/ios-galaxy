@@ -49,6 +49,12 @@ void con_flush(void)
 	do {
 		__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
 	} while (!(intr[0] & (1u << 8)) && t - t0 < f / 10);	/* 100 ms cap */
+#elif defined(A750FN)
+        volatile uint32_t *decon = (volatile uint32_t *)0x14860000UL;
+        decon[0x00 / 4] |= 3u;
+        decon[0x60 / 4] = 0x80000000u;
+        decon[0x70 / 4] = (decon[0x70 / 4] & ~0x20u) | 0x100u;
+        __asm__ volatile("dsb sy" ::: "memory");
 #endif
 }
 

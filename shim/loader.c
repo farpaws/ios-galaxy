@@ -14,6 +14,8 @@
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
+#define RD_HOLE_OFF		0x1000000UL
+#define RD_HOLE_SIZE		0x80000UL
 
 struct payload_seg {
 	uint64_t vmaddr, vmsize, file_off, file_size;
@@ -58,6 +60,27 @@ static void copy64(uintptr_t dst, uintptr_t src, uint64_t n)
 		d[i] = s[i];
 }
 
+static void rd_copy64(uintptr_t dst, uintptr_t rd_start, uint64_t rd_len, uint64_t off, uint64_t n)
+{
+#ifdef A750FN
+	if (rd_len > RD_HOLE_OFF) {
+		if (off >= RD_HOLE_OFF) {
+			copy64(dst, rd_start + off + RD_HOLE_SIZE, n);
+			return;
+		}
+		if (off + n > RD_HOLE_OFF) {
+			uint64_t n1 = RD_HOLE_OFF - off;
+			copy64(dst, rd_start + off, n1);
+			copy64(dst + n1, rd_start + RD_HOLE_OFF + RD_HOLE_SIZE, n - n1);
+			return;
+		}
+	}
+#else
+	(void)rd_len;
+#endif
+	copy64(dst, rd_start + off, n);
+}
+
 static void zero64(uintptr_t dst, uint64_t n)
 {
 	volatile uint64_t *d = (volatile uint64_t *)dst;
@@ -89,6 +112,9 @@ const char *loader_boot(uintptr_t dtb)
 const char *loader_boot_rd(uint64_t rd_start, uint64_t rd_end)
 {
 	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
+	if (rd_end <= rd_start || rd_end - rd_start < sizeof(struct payload))
+		return "initrd too small";
+	uint64_t rd_len = rd_end - rd_start;
 
 	const struct payload *p = (const struct payload *)rd_start;
 	if (!magic_ok(p->magic))
@@ -108,7 +134,7 @@ const char *loader_boot_rd(uint64_t rd_start, uint64_t rd_end)
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
-		copy64(dst, rd_start + s->file_off, s->file_size);
+		rd_copy64(dst, rd_start, rd_len, s->file_off, s->file_size);
 		if (s->vmsize > s->file_size)
 			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));
 	}
@@ -116,7 +142,7 @@ const char *loader_boot_rd(uint64_t rd_start, uint64_t rd_end)
 
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
-	copy64(adt_pa, rd_start + p->adt_off, p->adt_size);
+	rd_copy64(adt_pa, rd_start, rd_len, p->adt_off, p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top = ba_pa + PAGE_16K;
 

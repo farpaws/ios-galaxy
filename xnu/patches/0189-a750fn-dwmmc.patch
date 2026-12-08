@@ -1,0 +1,490 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@
+ 
+ bsd/dev/memdev.c                       standard
+ bsd/dev/sweet_ufs.c                    standard
++bsd/dev/sweet_mmc.c                    standard
+ bsd/dev/mem.c                          standard
+ bsd/dev/munge.c                        optional config_requires_u32_munging
+ bsd/dev/unix_startup.c                 standard
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -767,9 +767,22 @@
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
+-//	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
++//	SWEET: root on a GPT partition of the internal UFS or eMMC
+ //
+-	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++	if (strcmp(rdBootVar, "ufsroot0") == 0 || strcmp(rdBootVar, "mmcroot0") == 0) {
++		DTEntry mmc_node;
++		if (strcmp(rdBootVar, "mmcroot0") == 0 ||
++		    SecureDTLookupEntry(NULL, "/sweet-mmc", &mmc_node) == kSuccess) {
++			extern int sweet_mmc_rootdev(dev_t *dev);
++			OSSafeReleaseNULL(matching);
++			int mmc_error = sweet_mmc_rootdev(root);
++			if (mmc_error) {
++				panic("IOFindBSDRoot: SWEET MMC root %s unavailable: %d", rdBootVar, mmc_error);
++			}
++			strlcpy(rootName, "mmcroot0", rootNameSize);
++			IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++			*oflags = 0;
++			goto iofrootx;
++		}
+ 		extern int sweet_ufs_rootdev(dev_t *dev);
+ 		OSSafeReleaseNULL(matching);
+ 		int ufs_error = sweet_ufs_rootdev(root);
+--- a/bsd/dev/sweet_mmc.c
++++ b/bsd/dev/sweet_mmc.c
+@@ -0,0 +1,422 @@
++/*
++ * SWEET internal eMMC root device (Exynos DesignWare MMC, polled PIO).
++ * Reuses the controller state left by S-Boot (0x13500000, 8-bit, 64-bit FIFO
++ * at +0x200). Exposes one GPT partition (boot-arg mmcroot= or ufsroot=,
++ * default "userdata") as mmcroot0 / rmmcroot0. Read-only unless mmcrw=1 or
++ * ufsrw=1 is set.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define REG_CTRL                0x00
++#define REG_BLKSIZ              0x1C
++#define REG_BYTCNT              0x20
++#define REG_CMDARG              0x28
++#define REG_CMD                 0x2C
++#define REG_RINTSTS             0x44
++#define REG_STATUS              0x48
++#define REG_FIFO                0x200
++
++#define CTRL_FIFO_RESET         (1u << 1)
++#define RINTSTS_CDONE           (1u << 2)
++#define RINTSTS_DTO             (1u << 3)
++#define RINTSTS_ACD             (1u << 14)
++#define RINTSTS_ERR             0xBFC2u
++
++#define STATUS_FIFO_EMPTY       (1u << 2)
++#define STATUS_FIFO_FULL        (1u << 3)
++#define STATUS_DATA_BUSY        (1u << 9)
++
++#define CMD_RESP_EXP            (1u << 6)
++#define CMD_CHECK_CRC           (1u << 8)
++#define CMD_DATA_EXP            (1u << 9)
++#define CMD_WRITE               (1u << 10)
++#define CMD_AUTO_STOP           (1u << 12)
++#define CMD_WAIT_PRV            (1u << 13)
++#define CMD_START               (1u << 31)
++
++#define MMC_BLOCK               512u
++#define BOUNCE_SIZE             (128u << 10)
++#define CMD_TIMEOUT_NS          (2ull * NSEC_PER_SEC)
++
++static struct {
++       vm_offset_t regs;
++       uint64_t *bounce;
++       uint64_t first_block, nblocks;
++       uint32_t secsize;
++       bool writable;
++       int bmajor, cmajor;
++       dev_t bdev;
++       bool ready;
++} sm;
++
++static LCK_GRP_DECLARE(sweet_mmc_grp, "sweet_mmc");
++static LCK_MTX_DECLARE(sweet_mmc_lock, &sweet_mmc_grp);
++
++static inline uint32_t mmc_rd(uint32_t off) { return *(volatile uint32_t *)(sm.regs + off); }
++static inline void mmc_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(sm.regs + off) = v; }
++
++static uint64_t
++mmc_deadline(uint64_t ns)
++{
++       uint64_t d;
++       nanoseconds_to_absolutetime(ns, &d);
++       return mach_absolute_time() + d;
++}
++
++static int
++mmc_rw_blocks(uint64_t lba, uint32_t count, bool write)
++{
++       if (count == 0 || count > BOUNCE_SIZE / MMC_BLOCK || lba > UINT32_MAX) {
++               return EINVAL;
++       }
++       mmc_wr(REG_RINTSTS, 0xFFFFFFFFu);
++       mmc_wr(REG_CTRL, mmc_rd(REG_CTRL) | CTRL_FIFO_RESET);
++       uint64_t dl = mmc_deadline(CMD_TIMEOUT_NS);
++       while (mmc_rd(REG_CTRL) & CTRL_FIFO_RESET) {
++               if (mach_absolute_time() > dl) {
++                       return ETIMEDOUT;
++               }
++       }
++       dl = mmc_deadline(CMD_TIMEOUT_NS);
++       while (mmc_rd(REG_STATUS) & STATUS_DATA_BUSY) {
++               if (mach_absolute_time() > dl) {
++                       return EBUSY;
++               }
++       }
++
++       mmc_wr(REG_BLKSIZ, MMC_BLOCK);
++       mmc_wr(REG_BYTCNT, count * MMC_BLOCK);
++       mmc_wr(REG_CMDARG, (uint32_t)lba);
++
++       uint32_t idx = write ? (count > 1 ? 25u : 24u) : (count > 1 ? 18u : 17u);
++       uint32_t cmd = idx | CMD_RESP_EXP | CMD_CHECK_CRC | CMD_DATA_EXP | CMD_WAIT_PRV | CMD_START;
++       if (write) {
++               cmd |= CMD_WRITE;
++       }
++       if (count > 1) {
++               cmd |= CMD_AUTO_STOP;
++       }
++       mmc_wr(REG_CMD, cmd);
++
++       dl = mmc_deadline(CMD_TIMEOUT_NS);
++       while (mmc_rd(REG_CMD) & CMD_START) {
++               if (mach_absolute_time() > dl) {
++                       return ETIMEDOUT;
++               }
++       }
++
++       volatile uint64_t *fifo = (volatile uint64_t *)(sm.regs + REG_FIFO);
++       uint32_t total = count * (MMC_BLOCK / 8u), done = 0;
++       dl = mmc_deadline(CMD_TIMEOUT_NS);
++       while (done < total) {
++               uint32_t st = mmc_rd(REG_RINTSTS);
++               if (st & RINTSTS_ERR) {
++                       printf("SWEET MMC: cmd %u error rintsts 0x%x at lba 0x%llx\n", idx, st, lba);
++                       return EIO;
++               }
++               if (!write && !(mmc_rd(REG_STATUS) & STATUS_FIFO_EMPTY)) {
++                       sm.bounce[done++] = *fifo;
++                       dl = mmc_deadline(CMD_TIMEOUT_NS);
++               } else if (write && !(mmc_rd(REG_STATUS) & STATUS_FIFO_FULL)) {
++                       *fifo = sm.bounce[done++];
++                       dl = mmc_deadline(CMD_TIMEOUT_NS);
++               } else if (mach_absolute_time() > dl) {
++                       printf("SWEET MMC: cmd %u FIFO timeout (%u/%u) rintsts 0x%x\n", idx, done, total, st);
++                       return ETIMEDOUT;
++               }
++       }
++
++       uint32_t wait_bits = RINTSTS_DTO | (count > 1 ? RINTSTS_ACD : 0u);
++       dl = mmc_deadline(CMD_TIMEOUT_NS);
++       while ((mmc_rd(REG_RINTSTS) & wait_bits) != wait_bits) {
++               uint32_t st = mmc_rd(REG_RINTSTS);
++               if (st & RINTSTS_ERR) {
++                       printf("SWEET MMC: cmd %u end error rintsts 0x%x\n", idx, st);
++                       return EIO;
++               }
++               if (mach_absolute_time() > dl) {
++                       return ETIMEDOUT;
++               }
++       }
++       if (write) {
++               dl = mmc_deadline(CMD_TIMEOUT_NS);
++               while (mmc_rd(REG_STATUS) & STATUS_DATA_BUSY) {
++                       if (mach_absolute_time() > dl) {
++                               return ETIMEDOUT;
++                       }
++               }
++       }
++       return 0;
++}
++
++static int
++mmc_write_blocks(uint64_t lba, uint32_t count)
++{
++       if (!sm.writable || !sm.nblocks || count == 0 || count > BOUNCE_SIZE / MMC_BLOCK ||
++           lba < sm.first_block || lba - sm.first_block >= sm.nblocks ||
++           count > sm.nblocks - (lba - sm.first_block) || lba + count - 1 > UINT32_MAX) {
++               printf("SWEET MMC: refusing write of %u blocks at 0x%llx\n", count, lba);
++               return EPERM;
++       }
++       return mmc_rw_blocks(lba, count, true);
++}
++
++static int
++mmc_find_partition(const char *want)
++{
++       const uint8_t *b = (const uint8_t *)sm.bounce;
++       int error = mmc_rw_blocks(1, 1, false);
++       if (error) {
++               return error;
++       }
++       if (memcmp(b, "EFI PART", 8) != 0) {
++               printf("SWEET MMC: no GPT header at LBA 1\n");
++               return ENXIO;
++       }
++       uint64_t entry_lba;
++       uint32_t nent, esz;
++       memcpy(&entry_lba, b + 72, 8);
++       memcpy(&nent, b + 80, 4);
++       memcpy(&esz, b + 84, 4);
++       if (esz != 128 || nent == 0 || nent * esz > BOUNCE_SIZE) {
++               printf("SWEET MMC: unsupported GPT entries %u x %u\n", nent, esz);
++               return ENXIO;
++       }
++       error = mmc_rw_blocks(entry_lba, (nent * esz + MMC_BLOCK - 1) / MMC_BLOCK, false);
++       if (error) {
++               return error;
++       }
++       for (uint32_t i = 0; i < nent; i++) {
++               const uint8_t *e = b + i * esz;
++               char name[37];
++               unsigned c;
++               for (c = 0; c < 36; c++) {
++                       uint16_t ch = (uint16_t)(e[56 + 2 * c] | (e[57 + 2 * c] << 8));
++                       if (ch == 0 || ch > 0x7f) {
++                               break;
++                       }
++                       name[c] = (char)ch;
++               }
++               name[c] = 0;
++               if (strcmp(name, want) != 0) {
++                       continue;
++               }
++               uint64_t first, last;
++               memcpy(&first, e + 32, 8);
++               memcpy(&last, e + 40, 8);
++               if (last < first) {
++                       return ENXIO;
++               }
++               sm.first_block = first;
++               sm.nblocks = last - first + 1;
++               return 0;
++       }
++       printf("SWEET MMC: no GPT partition named \"%s\"\n", want);
++       return ENOENT;
++}
++
++static int
++sweet_mmc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++       if (!sm.ready) {
++               return ENXIO;
++       }
++       return ((flags & FWRITE) && !sm.writable) ? EROFS : 0;
++}
++
++static int
++sweet_mmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++       return 0;
++}
++
++static void
++sweet_mmc_strategy(buf_t bp)
++{
++       int error = 0;
++       caddr_t vaddr = NULL;
++       uint64_t off = (uint64_t)buf_blkno(bp) * sm.secsize;
++       uint32_t count = buf_count(bp);
++       uint64_t part_bytes = sm.nblocks * MMC_BLOCK;
++       bool rd = (buf_flags(bp) & B_READ) != 0;
++
++       buf_setresid(bp, count);
++       if (!rd && !sm.writable) {
++               error = EROFS;
++               goto done;
++       }
++       if (off > part_bytes || count > part_bytes - off) {
++               error = EINVAL;
++               goto done;
++       }
++       if (count == 0) {
++               goto done;
++       }
++       if (buf_map(bp, &vaddr)) {
++               error = EIO;
++               goto done;
++       }
++
++       lck_mtx_lock(&sweet_mmc_lock);
++       for (uint32_t xfer = 0; xfer < count;) {
++               uint64_t pos = off + xfer;
++               uint64_t lba = pos / MMC_BLOCK;
++               uint32_t skip = (uint32_t)(pos % MMC_BLOCK);
++               uint32_t want = MIN(count - xfer, BOUNCE_SIZE - skip);
++               uint32_t blocks = (skip + want + MMC_BLOCK - 1) / MMC_BLOCK;
++               uint8_t *bounce = (uint8_t *)sm.bounce;
++               if (rd) {
++                       error = mmc_rw_blocks(sm.first_block + lba, blocks, false);
++                       if (!error) {
++                               memcpy(vaddr + xfer, bounce + skip, want);
++                       }
++               } else {
++                       if (skip || (want % MMC_BLOCK)) {
++                               error = mmc_rw_blocks(sm.first_block + lba, blocks, false);
++                       }
++                       if (!error) {
++                               memcpy(bounce + skip, vaddr + xfer, want);
++                               error = mmc_write_blocks(sm.first_block + lba, blocks);
++                       }
++               }
++               if (error) {
++                       break;
++               }
++               xfer += want;
++               buf_setresid(bp, count - xfer);
++       }
++       lck_mtx_unlock(&sweet_mmc_lock);
++       buf_unmap(bp);
++
++done:
++       if (error) {
++               buf_seterror(bp, error);
++       }
++       buf_biodone(bp);
++}
++
++static int
++sweet_mmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++       uint32_t *f = (uint32_t *)data;
++       uint64_t *o = (uint64_t *)data;
++
++       switch (cmd) {
++       case DKIOCGETBLOCKSIZE:
++               *f = sm.secsize;
++               return 0;
++       case DKIOCSETBLOCKSIZE:
++               if (is_char) {
++                       return ENODEV;
++               }
++               if (*f < DEV_BSIZE || *f > 4096u || (*f & (*f - 1))) {
++                       return EINVAL;
++               }
++               sm.secsize = *f;
++               return 0;
++       case DKIOCGETPHYSICALBLOCKSIZE:
++               *f = MMC_BLOCK;
++               return 0;
++       case DKIOCGETBLOCKCOUNT:
++               *o = sm.nblocks * MMC_BLOCK / sm.secsize;
++               return 0;
++       case DKIOCISWRITABLE:
++               *f = sm.writable;
++               return 0;
++       case DKIOCSYNCHRONIZE:
++       case DKIOCSYNCHRONIZECACHE:
++               return 0;
++       case DKIOCGETMAXBLOCKCOUNTREAD:
++               *o = BOUNCE_SIZE / sm.secsize;
++               return 0;
++       case DKIOCGETMAXBLOCKCOUNTWRITE:
++               *o = sm.writable ? BOUNCE_SIZE / sm.secsize : 0;
++               return 0;
++       case DKIOCGETMAXSEGMENTCOUNTREAD:
++       case DKIOCGETMAXSEGMENTCOUNTWRITE:
++               *o = 1;
++               return 0;
++       default:
++               return ENOTTY;
++       }
++}
++
++static int sweet_mmc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p) { return sweet_mmc_ioctl(dev, cmd, data, flag, p, 0); }
++static int sweet_mmc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p) { return sweet_mmc_ioctl(dev, cmd, data, flag, p, 1); }
++static int sweet_mmc_psize(__unused dev_t dev) { return sm.ready ? (int)MIN(sm.nblocks * MMC_BLOCK / sm.secsize, INT_MAX) : -1; }
++static int sweet_mmc_read(dev_t dev, struct uio *uio, __unused int ioflag) { return physio(sweet_mmc_strategy, NULL, dev, B_READ, minphys, uio, (int)sm.secsize); }
++static int sweet_mmc_write(dev_t dev, struct uio *uio, __unused int ioflag) { return sm.writable ? physio(sweet_mmc_strategy, NULL, dev, B_WRITE, minphys, uio, (int)sm.secsize) : EROFS; }
++
++static const struct bdevsw sweet_mmc_bdevsw = {
++       .d_open = sweet_mmc_open, .d_close = sweet_mmc_close, .d_strategy = sweet_mmc_strategy,
++       .d_ioctl = sweet_mmc_bioctl, .d_dump = eno_dump, .d_psize = sweet_mmc_psize, .d_type = D_DISK,
++};
++
++static const struct cdevsw sweet_mmc_cdevsw = {
++       .d_open = sweet_mmc_open, .d_close = sweet_mmc_close, .d_read = sweet_mmc_read,
++       .d_write = sweet_mmc_write, .d_ioctl = sweet_mmc_cioctl, .d_stop = eno_stop,
++       .d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select, .d_mmap = eno_mmap,
++       .d_strategy = eno_strat, .d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = D_DISK,
++};
++
++static int
++sweet_mmc_init(void)
++{
++       DTEntry node;
++       uintptr_t const *reg = NULL;
++       unsigned int size = 0;
++       char want[64] = "userdata";
++
++       if (SecureDTLookupEntry(NULL, "/sweet-mmc", &node) != kSuccess ||
++           SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++           size < 2 * sizeof(uintptr_t)) {
++               printf("SWEET MMC: no /sweet-mmc node in the device tree\n");
++               return ENXIO;
++       }
++       PE_parse_boot_argn("ufsroot", want, sizeof(want));
++       PE_parse_boot_argn("mmcroot", want, sizeof(want));
++       uint32_t rw = 0;
++       PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++       PE_parse_boot_argn("mmcrw", &rw, sizeof(rw));
++
++       sm.regs = ml_io_map(reg[0], reg[1]);
++       sm.bounce = (uint64_t *)kalloc_data(BOUNCE_SIZE, Z_WAITOK | Z_ZERO);
++       if (!sm.regs || sm.bounce == NULL) {
++               return ENOMEM;
++       }
++       sm.secsize = DEV_BSIZE;
++
++       lck_mtx_lock(&sweet_mmc_lock);
++       int error = mmc_find_partition(want);
++       lck_mtx_unlock(&sweet_mmc_lock);
++       if (error) {
++               return error;
++       }
++
++       sm.bmajor = bdevsw_add(-1, &sweet_mmc_bdevsw);
++       if (sm.bmajor < 0) {
++               return ENXIO;
++       }
++       sm.cmajor = cdevsw_add_with_bdev(-1, &sweet_mmc_cdevsw, sm.bmajor);
++       if (sm.cmajor < 0) {
++               return ENXIO;
++       }
++       sm.bdev = makedev(sm.bmajor, 0);
++       devfs_make_node(sm.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "mmcroot0");
++       devfs_make_node(makedev(sm.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rmmcroot0");
++       sm.writable = (rw != 0);
++       sm.ready = true;
++       printf("SWEET MMC: \"%s\": first block 0x%llx, %llu MiB, %s\n",
++           want, sm.first_block, sm.nblocks * MMC_BLOCK >> 20,
++           sm.writable ? "read-write" : "read-only");
++       return 0;
++}
++
++int sweet_mmc_rootdev(dev_t *dev);
++
++int
++sweet_mmc_rootdev(dev_t *dev)
++{
++       if (!sm.ready) {
++               int error = sweet_mmc_init();
++               if (error) {
++                       return error;
++               }
++       }
++       *dev = sm.bdev;
++       return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
